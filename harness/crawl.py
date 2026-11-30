@@ -24,6 +24,7 @@ from harness.discover_urls import (
     extract_title,
     http_get,
     normalize_url,
+    validate_fetch_url,
 )
 from harness.version import HARNESS_VERSION
 
@@ -110,6 +111,12 @@ def _capture_screenshot(url: str, abs_path: str) -> bool:
     """Best-effort screenshot. Off unless STOREFRONT_AUDIT_SCREENSHOTS is truthy and
     Playwright is importable + working. Never raises."""
     if os.environ.get("STOREFRONT_AUDIT_SCREENSHOTS", "").lower() not in ("1", "true", "yes"):
+        return False
+    try:
+        # Same SSRF guard as http_get: never point the browser at local or
+        # private targets (http_get fails soft, so this path saw no check).
+        validate_fetch_url(url)
+    except Exception:
         return False
     try:
         from playwright.sync_api import sync_playwright

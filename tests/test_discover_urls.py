@@ -273,3 +273,63 @@ def test_validate_fetch_url_blocks_ipv4_mapped_ipv6_from_dns(monkeypatch):
 
 def test_validate_fetch_url_allows_ipv4_mapped_public_address():
     assert validate_fetch_url("http://[::ffff:93.184.216.34]/") == "http://[::ffff:93.184.216.34]/"
+
+
+
+def test_validate_fetch_url_blocks_non_global_and_embedded_ipv4(monkeypatch):
+    # 100.64.0.0/10 shared space (Alibaba Cloud metadata) is not is_private
+    # but is not globally routable; 6to4 can embed loopback/metadata IPv4.
+    for url in (
+        "http://100.100.100.200/latest/meta-data/",
+        "http://[2002:a9fe:a9fe::1]/",
+        "http://[2002:7f00:1::1]/",
+    ):
+        with pytest.raises(UnsafeFetchURL):
+            validate_fetch_url(url)
+
+    _public_dns(monkeypatch, ip="100.100.100.200")
+    with pytest.raises(UnsafeFetchURL):
+        validate_fetch_url("http://metadata.example.com/")
+
+
+def test_validate_fetch_url_allows_public_ipv6():
+    assert validate_fetch_url("http://[2606:4700::1111]/") == "http://[2606:4700::1111]/"
+
+
+def test_screenshot_never_navigates_to_unsafe_target(monkeypatch, tmp_path):
+    import types
+
+    from harness import crawl
+
+    visited = []
+
+    class _Page:
+        def goto(self, url, **k):
+            visited.append(url)
+
+        def screenshot(self, **k):
+            pass
+
+    class _PW:
+        def __enter__(self):
+            browser = types.SimpleNamespace(new_page=_Page, close=lambda: None)
+            return types.SimpleNamespace(
+                chromium=types.SimpleNamespace(launch=lambda: browser)
+            )
+
+        def __exit__(self, *a):
+            return False
+
+    fake = types.ModuleType("playwright.sync_api")
+    fake.sync_playwright = _PW
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake)
+    monkeypatch.setenv("STOREFRONT_AUDIT_SCREENSHOTS", "1")
+
+    shot = str(tmp_path / "s.png")
+    assert crawl._capture_screenshot("http://169.254.169.254/", shot) is False
+    assert visited == []
+
+    _public_dns(monkeypatch)
+    assert crawl._capture_screenshot("https://store.example.com/", shot) is True
+    assert visited == ["https://store.example.com/"]

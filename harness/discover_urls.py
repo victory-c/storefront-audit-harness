@@ -272,8 +272,20 @@ def _is_blocked_ip(ip) -> bool:
     mapped = getattr(ip, "ipv4_mapped", None)
     if mapped is not None:
         ip = mapped
+    # 6to4 (2002::/16) and Teredo (2001::/32) embed an IPv4 address that a
+    # relay may route to; block when the embedded address is itself blocked.
+    embedded = [getattr(ip, "sixtofour", None)]
+    teredo = getattr(ip, "teredo", None)
+    if teredo:
+        embedded.extend(teredo)
+    if any(e is not None and _is_blocked_ip(e) for e in embedded):
+        return True
     return (
-        ip.is_loopback
+        # Anything not globally routable: also covers ranges is_private
+        # misses, e.g. 100.64.0.0/10 shared space (Alibaba Cloud metadata
+        # lives at 100.100.100.200).
+        not ip.is_global
+        or ip.is_loopback
         or ip.is_private
         or ip.is_link_local
         or ip.is_multicast
