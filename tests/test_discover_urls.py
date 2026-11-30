@@ -1,23 +1,31 @@
 """Unit tests for deterministic URL discovery (no live network)."""
 import os
 import random
+import socket
 import sys
+import urllib.request
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+import pytest  # noqa: E402
+
 from harness.discover_urls import (  # noqa: E402
     DiscoveredURL,
     TYPE_PRIORITY,
+    UnsafeFetchURL,
+    _SafeRedirectHandler,
     _dedupe_key,
     classify_nav_link,
     classify_url,
     extract_links,
     extract_sitemaps_from_robots,
+    http_get,
     normalize_url,
     parse_sitemap_xml,
     select_representative,
+    validate_fetch_url,
 )
 
 
@@ -183,3 +191,85 @@ def test_selection_dedupes_www_variants():
     ]
     sel = select_representative(data, max_pages=15)
     assert len([d for d in sel if d.page_type == "homepage"]) == 1
+
+
+# --------------------------------------------------------------------------- #
+# SSRF guard
+# --------------------------------------------------------------------------- #
+def _public_dns(monkeypatch, ip="93.184.216.34"):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **k: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, a[1] or 443))
+        ],
+    )
+
+
+def test_http_get_fails_soft_for_non_http_and_local_targets():
+    for url in (
+        "file:///etc/passwd",
+        "http://localhost/",
+        "http://127.0.0.1/",
+        "http://[::1]/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:169.254.169.254]/",
+    ):
+        status, body, ctype, error = http_get(url)
+        assert status is None
+        assert body is None
+        assert ctype == ""
+        assert error and error.startswith("UnsafeFetchURL:")
+
+
+def test_validate_fetch_url_blocks_dns_to_private_ip(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **k: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.10", 443))
+        ],
+    )
+
+    with pytest.raises(UnsafeFetchURL):
+        validate_fetch_url("https://store.example.com/")
+
+
+def test_validate_fetch_url_allows_public_dns(monkeypatch):
+    _public_dns(monkeypatch)
+
+    assert validate_fetch_url("https://store.example.com/") == "https://store.example.com/"
+
+
+def test_redirect_handler_revalidates_redirect_target(monkeypatch):
+    _public_dns(monkeypatch)
+    handler = _SafeRedirectHandler()
+    req = urllib.request.Request("https://store.example.com/")
+
+    with pytest.raises(UnsafeFetchURL):
+        handler.redirect_request(
+            req,
+            None,
+            302,
+            "Found",
+            {},
+            "http://169.254.169.254/latest/meta-data/",
+        )
+
+
+def test_validate_fetch_url_blocks_ipv4_mapped_ipv6_from_dns(monkeypatch):
+    for mapped in ("::ffff:127.0.0.1", "::ffff:10.0.0.10", "::ffff:169.254.169.254"):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *a, _ip=mapped, **k: [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (_ip, 443, 0, 0))
+            ],
+        )
+        with pytest.raises(UnsafeFetchURL):
+            validate_fetch_url("https://store.example.com/")
+
+
+def test_validate_fetch_url_allows_ipv4_mapped_public_address():
+    assert validate_fetch_url("http://[::ffff:93.184.216.34]/") == "http://[::ffff:93.184.216.34]/"
