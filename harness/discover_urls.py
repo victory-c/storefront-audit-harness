@@ -14,8 +14,10 @@ products.json.
 from __future__ import annotations
 
 import html as _html
+import ipaddress
 import json
 import re
+import socket
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -39,9 +41,11 @@ __all__ = [
     "TYPE_PRIORITY",
     "DEFAULT_QUOTAS",
     "http_get",
+    "validate_fetch_url",
 ]
 
 DEFAULT_TIMEOUT = 15
+MAX_REDIRECTS = 5
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -52,6 +56,11 @@ DEFAULT_HEADERS = {
                "image/avif,image/webp,*/*;q=0.8"),
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+
+class UnsafeFetchURL(ValueError):
+    """Raised when an outbound crawl URL targets a local or private network."""
+
 
 TYPE_ORDER = [
     "homepage", "product", "collection", "cart",
@@ -257,11 +266,95 @@ def select_representative(found, max_pages: int = 15, quotas=None) -> list:
 # --------------------------------------------------------------------------- #
 # Network helpers (isolated, fail-soft)
 # --------------------------------------------------------------------------- #
+def _is_blocked_ip(ip) -> bool:
+    # Unwrap IPv4-mapped IPv6 (::ffff:a.b.c.d) so the IPv4 checks apply;
+    # older Pythons don't propagate is_loopback/is_private through the mapping.
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    # 6to4 (2002::/16) and Teredo (2001::/32) embed an IPv4 address that a
+    # relay may route to; block when the embedded address is itself blocked.
+    embedded = [getattr(ip, "sixtofour", None)]
+    teredo = getattr(ip, "teredo", None)
+    if teredo:
+        embedded.extend(teredo)
+    if any(e is not None and _is_blocked_ip(e) for e in embedded):
+        return True
+    return (
+        # Anything not globally routable: also covers ranges is_private
+        # misses, e.g. 100.64.0.0/10 shared space (Alibaba Cloud metadata
+        # lives at 100.100.100.200).
+        not ip.is_global
+        or ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _host_ips(host: str, port: int | None) -> list:
+    try:
+        return [ipaddress.ip_address(host)]
+    except ValueError:
+        pass
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise UnsafeFetchURL(f"Cannot resolve host {host!r}: {e}") from e
+
+    ips = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        try:
+            ips.append(ipaddress.ip_address(sockaddr[0]))
+        except ValueError:
+            continue
+    if not ips:
+        raise UnsafeFetchURL(f"Cannot resolve host {host!r}")
+    return ips
+
+
+def validate_fetch_url(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise UnsafeFetchURL("Only http and https URLs may be fetched")
+    if not parsed.hostname:
+        raise UnsafeFetchURL("Fetch URL must include a hostname")
+
+    host = parsed.hostname.rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        raise UnsafeFetchURL("Localhost URLs may not be fetched")
+
+    for ip in _host_ips(host, parsed.port):
+        if _is_blocked_ip(ip):
+            raise UnsafeFetchURL(f"Blocked private or local address {ip}")
+    return url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_fetch_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_opener():
+    return urllib.request.build_opener(_SafeRedirectHandler())
+
+
 def http_get(url: str, timeout: int = DEFAULT_TIMEOUT):
     """Return (status_code | None, body_bytes | None, content_type, error)."""
-    req = urllib.request.Request(url, headers=DEFAULT_HEADERS)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        validate_fetch_url(url)
+        req = urllib.request.Request(url, headers=DEFAULT_HEADERS)
+        with _safe_opener().open(req, timeout=timeout) as resp:
+            validate_fetch_url(resp.geturl())
             return resp.getcode(), resp.read(), resp.headers.get_content_type(), None
     except urllib.error.HTTPError as e:
         body = b""
@@ -271,6 +364,8 @@ def http_get(url: str, timeout: int = DEFAULT_TIMEOUT):
             pass
         ctype = e.headers.get_content_type() if e.headers else ""
         return e.code, body, ctype, None
+    except UnsafeFetchURL as e:
+        return None, None, "", f"UnsafeFetchURL: {e}"
     except Exception as e:  # URLError, timeout, SSL, etc.
         return None, None, "", f"{type(e).__name__}: {e}"
 
